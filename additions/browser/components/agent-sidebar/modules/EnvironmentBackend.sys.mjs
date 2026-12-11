@@ -44,7 +44,7 @@ import {
   firefoxGenerateOptions,
   validateFingerprint,
 } from "./EnvironmentFingerprint.sys.mjs";
-import { defaultProxy, engineFingerprintFor, fingerprintUserPrefs, profileUserJs } from "./EnvironmentPrefs.sys.mjs";
+import { defaultProxy, engineFingerprintFor, fingerprintUserPrefs, profileUserJs, validateProxy } from "./EnvironmentPrefs.sys.mjs";
 import { EnvironmentStore } from "./EnvironmentStore.sys.mjs";
 import { EnvironmentProcesses } from "./EnvironmentProcess.sys.mjs";
 import { CurrentProcessConfig } from "./EnvironmentCurrentProcess.sys.mjs";
@@ -117,12 +117,24 @@ export class EnvironmentBackend {
     await this._writeProfilePrefs(env, env.runtime?.marionettePort || null, runtimeConfig);
   }
 
+  async _readEnvironmentProxy(env) {
+    if (!(await IOUtils.exists(env.proxyPath))) {
+      return defaultProxy();
+    }
+    const proxy = await this._store.readJSON(env.proxyPath, null);
+    if (!proxy || typeof proxy !== "object" || Array.isArray(proxy)) {
+      throw new Error("environment proxy configuration is missing or invalid");
+    }
+    validateProxy(proxy);
+    return proxy;
+  }
+
   async _writeProfilePrefs(env, port = null, runtimeConfig = null) {
     await IOUtils.makeDirectory(env.profilePath, { ignoreExisting: true, createAncestors: true });
     const config =
       runtimeConfig || {
         fingerprint: await this._store.readJSON(env.fingerprintPath, defaultFingerprint(env)),
-        proxy: await this._store.readJSON(env.proxyPath, defaultProxy()),
+        proxy: await this._readEnvironmentProxy(env),
       };
     await IOUtils.writeUTF8(this._store.paths(env.id).profileUserJsPath, profileUserJs(env, this._store.paths(env.id), port, config), {
       tmpPath: this._store.paths(env.id).profileUserJsPath + ".tmp",
@@ -136,7 +148,7 @@ export class EnvironmentBackend {
     if (!fingerprint || typeof fingerprint !== "object" || Array.isArray(fingerprint)) throw new Error("environment fingerprint configuration is missing or invalid");
     validateFingerprint(fingerprint);
     const engineFingerprint = engineFingerprintFor(fingerprint);
-    const proxy = await this._store.readJSON(env.proxyPath, defaultProxy());
+    const proxy = await this._readEnvironmentProxy(env);
     await this._store.writeJSON(p.runtimeFingerprintPath, engineFingerprint);
     await this._store.writeJSON(p.runtimeProxyPath, proxy);
     return {
@@ -812,6 +824,7 @@ export class EnvironmentBackend {
       data.schemaVersion = SCHEMA_VERSION;
     }
     if (configType === "fingerprint") validateFingerprint(data);
+    if (configType === "proxy") validateProxy(data);
     data.updatedAt = nowISO();
     const path = this._configPath(env, type);
     await this._store.writeJSON(path, data);
@@ -877,6 +890,7 @@ export class EnvironmentBackend {
       throw new Error("new environments only accept Firefox fingerprint JSON; Chrome-like imports are no longer supported");
     }
     if (payload.fingerprint) validateFingerprint(payload.fingerprint);
+    if (payload.proxy) validateProxy(payload.proxy);
 
     let env;
     if (!exists) {

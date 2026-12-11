@@ -202,9 +202,27 @@ for (const line of categoryLines) {
     process.exit(1);
   }
 }
-if (categoryLines.length < 2) {
+if (categoryLines.length < 4) {
   console.error("FAIL: agent-sidebar.manifest lost its startup categories");
   process.exit(1);
+}
+const xpcomManifestBlock = source.match(/XPCOM_MANIFESTS\s*\+=\s*\[([\s\S]*?)\n\]/);
+const xpcomManifests = xpcomManifestBlock ? [...xpcomManifestBlock[1].matchAll(/"([^"]+)"/g)].map(match => match[1]) : [];
+if (!xpcomManifests.includes("components.conf")) {
+  console.error("FAIL: components.conf is not registered in XPCOM_MANIFESTS");
+  process.exit(1);
+}
+const componentsConf = fs.readFileSync(fileURLToPath(new URL("../components.conf", import.meta.url)), "utf8");
+for (const expected of [
+  '"profile-after-change": "EnvironmentProxyStartup"',
+  '"esModule": "resource:///modules/agentsidebar/EnvironmentProxyRuntime.sys.mjs"',
+  '"constructor": "EnvironmentProxyStartup"',
+  "ProcessSelector.MAIN_PROCESS_ONLY",
+]) {
+  if (!componentsConf.includes(expected)) {
+    console.error(`FAIL: components.conf misses early proxy startup registration: ${expected}`);
+    process.exit(1);
+  }
 }
 
 console.log(`moz.build order, parent registration, startup categories, pinned release baseline, locale defaults, and fingerprint isolation: OK (${entries.length} files)`);

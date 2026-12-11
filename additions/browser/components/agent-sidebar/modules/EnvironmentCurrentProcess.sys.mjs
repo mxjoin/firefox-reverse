@@ -13,7 +13,7 @@ import {
   unwrapField,
 } from "./EnvironmentCommon.sys.mjs";
 import { buildFingerprint, fingerprintFromCapture, firefoxGenerateOptions, validateFingerprint } from "./EnvironmentFingerprint.sys.mjs";
-import { defaultProxy, fingerprintUserPrefs, mergeManagedUserJs, proxyUserPrefs, stripManagedUserJs } from "./EnvironmentPrefs.sys.mjs";
+import { defaultProxy, fingerprintUserPrefs, mergeManagedUserJs, proxyUserPrefs, stripManagedUserJs, validateProxy } from "./EnvironmentPrefs.sys.mjs";
 
 const CURRENT_PROCESS_DIR_NAME = ".current-process";
 export const CURRENT_PROCESS_ID = "current-process";
@@ -108,8 +108,12 @@ export class CurrentProcessConfig {
     const p = this.paths();
     const t = String(type || "fingerprint").toLowerCase();
     const path = t === "proxy" ? p.proxyPath : p.fingerprintPath;
-    let config = await this._store.readJSON(path, null);
+    const exists = await IOUtils.exists(path);
+    let config = exists ? await this._store.readJSON(path, null) : null;
     if (!config || typeof config !== "object" || Array.isArray(config)) {
+      if (exists && t === "proxy") {
+        throw new Error("current-process proxy configuration is corrupted or invalid");
+      }
       config = t === "proxy" ? defaultProxy() : this.defaultFingerprint(env);
       await this._store.writeJSON(path, config);
     }
@@ -196,6 +200,8 @@ export class CurrentProcessConfig {
       "frx.fingerprint.config.path",
       "frx.fingerprint.config.json",
       "frx.proxy.config.path",
+      "frx.proxy.managed",
+      "frx.proxy.mode",
       "frx.current_process.fingerprint.enabled",
     ]);
     await IOUtils.writeUTF8(p.profileUserJsPath, next, {
@@ -274,6 +280,7 @@ export class CurrentProcessConfig {
     }
     data.schemaVersion = data.schemaVersion || SCHEMA_VERSION;
     if (res.type === "fingerprint") validateFingerprint(data);
+    if (res.type === "proxy") validateProxy(data);
     data.updatedAt = nowISO();
     await this._store.writeJSON(res.path, data);
     const fingerprint =

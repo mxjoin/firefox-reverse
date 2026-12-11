@@ -1,28 +1,57 @@
 {
-  "_comment": "示例配置：复制为 proxy.json 并按需修改。proxy.json 不入库。",
+  "_comment": "示例配置：复制为 proxy.json 并按需修改。proxy.json 不入库。mode 支持 single（单级代理）或 chain（1～5 跳链式串联，每跳均支持 socks5 / http / https / socks4）；当前版本不支持 rules 分流，rules 必须保持空数组 []。",
 
+  "schemaVersion": 1,
   "enabled": false,
+  "mode": "single",
 
   "default": {
-    "type": "http",
-    "_type_options": ["direct", "http", "https", "socks4", "socks5"],
+    "type": "socks5",
+    "_type_options": ["direct", "socks5", "http", "https", "socks4", "system", "pac"],
     "host": "127.0.0.1",
-    "port": 8080,
-    "username": null,
-    "password": null
+    "port": 1080,
+    "username": "",
+    "password": "",
+    "remote_dns": true
   },
 
-  "rules": [
+  "chain": [
     {
-      "match": { "host": "*.example.com" },
-      "proxy": { "type": "socks5", "host": "127.0.0.1", "port": 1080 }
+      "id": "hop-1",
+      "name": "前置入口代理",
+      "enabled": true,
+      "type": "https",
+      "host": "entry.example.invalid",
+      "port": 443,
+      "username": "",
+      "password": ""
     },
     {
-      "match": { "url_regex": "^https://api\\.target\\.com/" },
-      "proxy": { "type": "direct" }
+      "id": "hop-2",
+      "name": "落地住宅 SOCKS5",
+      "enabled": true,
+      "type": "socks5",
+      "host": "exit.example.invalid",
+      "port": 46043,
+      "username": "",
+      "password": "",
+      "remote_dns": true
     }
   ],
 
-  "fallback_on_failure": true,
-  "no_proxy_for": ["localhost", "127.0.0.1", "::1"]
+  "chain_options": {
+    "connect_timeout_ms": 15000,
+    "handshake_timeout_ms": 15000
+  },
+
+  "rules": [],
+  "fallback_on_failure": false,
+  "no_proxy_for": ["localhost", "127.0.0.1", "::1"],
+  "dns": {
+    "socks_remote_dns": true
+  },
+  "webrtc": {
+    "prevent_local_ip_leak": true,
+    "proxy_only_if_behind_proxy": true
+  }
 }

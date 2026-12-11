@@ -62,6 +62,8 @@ SELFTESTS=(
   selftest-jsvmp-backend.mjs
   selftest-environment.mjs
   selftest-environment-control.mjs
+  selftest-environment-proxy.mjs
+  selftest-proxy-chain.mjs
   selftest-native-fingerprint.mjs
   selftest-e2e.mjs
 )

@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { isNativeFingerprint, nativeFingerprintDefaults } from "../modules/NativeFingerprintPolicy.sys.mjs";
+import { MAX_PROXY_CHAIN_HOPS, canonicalProxyType, defaultProxy, normalizeProxy, validateProxy } from "../modules/EnvironmentPrefs.sys.mjs";
 
 const CURRENT_PROCESS_TARGET = "__current_process__";
 
@@ -390,6 +391,389 @@ function TextField({ label, value, onChange }) {
   );
 }
 
+function PasswordField({ label, value, onChange, disabled = false, placeholder = "" }) {
+  const [visible, setVisible] = useState(false);
+  return (
+    <div className="env-field">
+      <span>{label}</span>
+      <div className="env-secret-input">
+        <input
+          type={visible ? "text" : "password"}
+          value={value ?? ""}
+          disabled={disabled}
+          placeholder={placeholder}
+          autoComplete="off"
+          onChange={e => onChange(e.target.value)}
+        />
+        <button
+          type="button"
+          className="env-secret-toggle"
+          disabled={disabled}
+          onClick={() => setVisible(v => !v)}
+          title={visible ? "隐藏密码" : "显示密码"}
+        >
+          {visible ? "隐藏" : "显示"}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function makeStarterHop(index, overrides = {}) {
+  return {
+    id: `hop-${Date.now().toString(36)}-${index + 1}`,
+    name: index === 0 ? "前置入口代理" : "落地出口代理",
+    enabled: true,
+    type: "socks5",
+    host: "",
+    port: index === 0 ? 7890 : 1080,
+    username: "",
+    password: "",
+    remote_dns: true,
+    ...overrides,
+  };
+}
+
+export function summarizeProxy(proxy) {
+  if (!proxy || proxy.enabled !== true) {
+    return "未启用（直连）";
+  }
+  const norm = normalizeProxy(proxy);
+  if (!norm.enabled || norm.effectiveMode === "disabled" || norm.effectiveMode === "direct") {
+    return "未启用（直连）";
+  }
+  if (norm.mode === "chain") {
+    if (norm.activeHops.length === 0) {
+      return "链式代理（未配置启用跳点）";
+    }
+    const route = norm.activeHops.map(h => h.type.toUpperCase()).join(" → ");
+    return `链式 ${norm.activeHops.length} 跳（${route}）`;
+  }
+  if (norm.effectiveMode === "system") {
+    return "跟随系统代理";
+  }
+  if (norm.effectiveMode === "pac") {
+    return `PAC (${norm.default.pacUrl || "未填 URL"})`;
+  }
+  if (norm.effectiveMode === "wpad") {
+    return "WPAD 自动检测";
+  }
+  const ep = norm.singleEndpoint;
+  const authBadge = ep.username ? " · 含认证" : "";
+  return `${ep.type.toUpperCase()} ${ep.host || "?"}:${ep.port || "?"}${authBadge}`;
+}
+
+export function ProxyForm({ proxy, setProxy }) {
+  if (!proxy) {
+    return null;
+  }
+  const enabled = proxy.enabled === true;
+  const rawMode = proxy.mode === "chain" ? "chain" : "single";
+  const uiMode = !enabled ? "disabled" : rawMode;
+  const def = proxy.default && typeof proxy.default === "object" ? proxy.default : defaultProxy().default;
+  const singleType = canonicalProxyType(def.type || "socks5", def.version);
+  const chain = Array.isArray(proxy.chain) ? proxy.chain : [];
+  const activeChainCount = chain.filter(h => h && h.enabled !== false).length;
+  const remoteDns = def.remote_dns !== false && proxy.dns?.socks_remote_dns !== false;
+  const failClosed = proxy.fallback_on_failure === false;
+  const noProxyText = Array.isArray(proxy.no_proxy_for)
+    ? proxy.no_proxy_for.join(", ")
+    : String(proxy.no_proxy_for ?? "localhost, 127.0.0.1, ::1");
+  const connectTimeoutMs = Number(proxy.chain_options?.connect_timeout_ms) || 15000;
+  const handshakeTimeoutMs = Number(proxy.chain_options?.handshake_timeout_ms) || 15000;
+
+  const updateProxy = mutator => {
+    setProxy(prev => {
+      const next = clone(prev || defaultProxy());
+      mutator(next);
+      next.updatedAt = new Date().toISOString();
+      return next;
+    });
+  };
+
+  const handleUiModeChange = nextUiMode => {
+    updateProxy(next => {
+      if (nextUiMode === "disabled") {
+        next.enabled = false;
+        return;
+      }
+      const wasDisabled = next.enabled !== true;
+      next.enabled = true;
+      next.mode = nextUiMode === "chain" ? "chain" : "single";
+      if (wasDisabled && next.fallback_on_failure === undefined) {
+        next.fallback_on_failure = false;
+      } else if (wasDisabled && next.default?.type === "direct" && (!Array.isArray(next.chain) || next.chain.length === 0)) {
+        // 首次从默认直连切换到代理时默认开启 Fail-Closed 防泄漏
+        next.fallback_on_failure = false;
+      }
+      if (next.mode === "single") {
+        next.default = next.default && typeof next.default === "object" ? next.default : {};
+        if (!next.default.type || next.default.type === "direct") {
+          next.default.type = "socks5";
+          next.default.port = next.default.port || 1080;
+        }
+      } else {
+        if (!Array.isArray(next.chain) || next.chain.length === 0) {
+          const seedFromSingle =
+            next.default && next.default.host && next.default.port && next.default.type && next.default.type !== "direct"
+              ? makeStarterHop(1, {
+                  name: "落地出口代理",
+                  type: canonicalProxyType(next.default.type, next.default.version),
+                  host: next.default.host,
+                  port: Number(next.default.port) || 1080,
+                  username: next.default.username || "",
+                  password: next.default.password || "",
+                })
+              : makeStarterHop(1);
+          next.chain = [makeStarterHop(0), seedFromSingle];
+        }
+      }
+    });
+  };
+
+  const setDefaultField = (key, value) => {
+    updateProxy(next => {
+      next.default = next.default && typeof next.default === "object" ? next.default : {};
+      next.default[key] = value;
+      if (key === "type" && canonicalProxyType(value) === "socks4") {
+        next.default.password = "";
+      }
+    });
+  };
+
+  const updateHop = (idx, patch) => {
+    updateProxy(next => {
+      const list = Array.isArray(next.chain) ? [...next.chain] : [];
+      const current = { ...(list[idx] || makeStarterHop(idx)), ...patch };
+      if (canonicalProxyType(current.type) === "socks4") {
+        current.password = "";
+      }
+      list[idx] = current;
+      next.chain = list;
+    });
+  };
+
+  const addHop = () => {
+    updateProxy(next => {
+      const list = Array.isArray(next.chain) ? [...next.chain] : [];
+      if (list.filter(h => h && h.enabled !== false).length >= MAX_PROXY_CHAIN_HOPS) {
+        return;
+      }
+      list.push(makeStarterHop(list.length, { name: `第 ${list.length + 1} 跳代理`, port: 1080 }));
+      next.chain = list;
+    });
+  };
+
+  const moveHop = (idx, delta) => {
+    updateProxy(next => {
+      const list = Array.isArray(next.chain) ? [...next.chain] : [];
+      const target = idx + delta;
+      if (target < 0 || target >= list.length) {
+        return;
+      }
+      const [moved] = list.splice(idx, 1);
+      list.splice(target, 0, moved);
+      next.chain = list;
+    });
+  };
+
+  const removeHop = idx => {
+    updateProxy(next => {
+      const list = Array.isArray(next.chain) ? [...next.chain] : [];
+      if (list.length <= 1) {
+        return;
+      }
+      list.splice(idx, 1);
+      next.chain = list;
+    });
+  };
+
+  const hopRoleLabel = (idx, hop) => {
+    if (hop.enabled === false) {
+      return `第 ${idx + 1} 跳 · 已停用`;
+    }
+    const activeIndices = chain.map((h, i) => (h && h.enabled !== false ? i : -1)).filter(i => i >= 0);
+    if (activeIndices.length <= 1) {
+      return `第 ${idx + 1} 跳 · 单跳直连`;
+    }
+    if (idx === activeIndices[0]) {
+      return `第 ${idx + 1} 跳 · 入口`;
+    }
+    if (idx === activeIndices[activeIndices.length - 1]) {
+      return `第 ${idx + 1} 跳 · 落地出口`;
+    }
+    return `第 ${idx + 1} 跳 · 中转`;
+  };
+
+  const chainPreview = chain
+    .filter(h => h && h.enabled !== false)
+    .map((h, i) => `#${i + 1} ${String(h.type || "socks5").toUpperCase()}(${h.host || "未填"}:${h.port || "?"})`)
+    .join(" → ");
+
+  return (
+    <div className="env-editor">
+      <SelectField label="代理运行模式" value={uiMode} onChange={handleUiModeChange}>
+        <option value="disabled">直连（不启用环境代理）</option>
+        <option value="single">单级代理（SOCKS5 / HTTP / HTTPS / SOCKS4 / PAC）</option>
+        <option value="chain">链式代理（多跳串联，1～5 跳，支持任意跳 HTTPS）</option>
+      </SelectField>
+
+      {uiMode === "single" && (
+        <div className="env-editor__grid">
+          <SelectField label="代理协议" value={singleType === "direct" ? "socks5" : singleType} onChange={v => setDefaultField("type", v)}>
+            <option value="socks5">SOCKS5（支持用户名/密码与远端 DNS）</option>
+            <option value="http">HTTP（支持用户名/密码 CONNECT）</option>
+            <option value="https">HTTPS（TLS 加密代理，支持用户名/密码）</option>
+            <option value="socks4">SOCKS4 / SOCKS4a（不支持密码）</option>
+            <option value="system">跟随操作系统代理</option>
+            <option value="pac">PAC 自动代理脚本</option>
+          </SelectField>
+
+          {singleType === "pac" && (
+            <Field label="PAC 脚本 URL" value={def.pacUrl || def.url || ""} onChange={v => setDefaultField("pacUrl", v)} />
+          )}
+
+          {(singleType === "socks5" || singleType === "http" || singleType === "https" || singleType === "socks4" || singleType === "direct") && (
+            <>
+              <Field label="代理主机 (Host / IP)" value={def.host || ""} onChange={v => setDefaultField("host", v)} />
+              <Field label="代理端口 (Port)" type="number" value={def.port || ""} onChange={v => setDefaultField("port", v)} />
+              <Field label="用户名（可选）" value={def.username || ""} onChange={v => setDefaultField("username", v)} />
+              <PasswordField
+                label={singleType === "socks4" ? "密码（SOCKS4 不支持密码）" : "密码（可选）"}
+                value={def.password || ""}
+                disabled={singleType === "socks4"}
+                placeholder={singleType === "socks4" ? "请改用 SOCKS5" : ""}
+                onChange={v => setDefaultField("password", v)}
+              />
+              {singleType === "http" && (
+                <CheckField
+                  label="同时将该 HTTP 代理用于 HTTPS 请求"
+                  checked={def.applyToHttps !== false}
+                  onChange={checked => setDefaultField("applyToHttps", checked)}
+                />
+              )}
+            </>
+          )}
+        </div>
+      )}
+
+      {uiMode === "chain" && (
+        <div className="env-proxy-chain">
+          <div className="env-proxy-chain__bar">
+            <span className="env-proxy-chain__flow" title={chainPreview}>
+              链路：浏览器 → {chainPreview || "未启用跳点"} → 目标站点
+            </span>
+            <button
+              type="button"
+              onClick={addHop}
+              disabled={activeChainCount >= MAX_PROXY_CHAIN_HOPS}
+              title={`最多支持 ${MAX_PROXY_CHAIN_HOPS} 个启用跳点`}
+            >
+              + 添加跳点 ({activeChainCount}/{MAX_PROXY_CHAIN_HOPS})
+            </button>
+          </div>
+
+          {activeChainCount === 1 && (
+            <p className="env-help">当前仅启用 1 跳，运行期将自动优化为单跳直连（不启动本机中继）。</p>
+          )}
+
+          {chain.map((hop, idx) => {
+            const hopType = canonicalProxyType(hop.type || "socks5", hop.version);
+            const hopEnabled = hop.enabled !== false;
+            return (
+              <div key={hop.id || idx} className={`env-hop-card ${hopEnabled ? "" : "is-disabled"}`}>
+                <div className="env-hop-card__head">
+                  <label className="env-check">
+                    <input
+                      type="checkbox"
+                      checked={hopEnabled}
+                      onChange={e => updateHop(idx, { enabled: e.target.checked })}
+                    />
+                    <strong>{hopRoleLabel(idx, hop)}</strong>
+                  </label>
+                  <div className="env-hop-card__actions">
+                    <button type="button" onClick={() => moveHop(idx, -1)} disabled={idx === 0} title="上移">↑</button>
+                    <button type="button" onClick={() => moveHop(idx, 1)} disabled={idx === chain.length - 1} title="下移">↓</button>
+                    <button type="button" className="is-danger" onClick={() => removeHop(idx)} disabled={chain.length <= 1} title="删除此跳">删除</button>
+                  </div>
+                </div>
+
+                <div className="env-editor__grid">
+                  <Field label="节点备注（可选）" value={hop.name || ""} onChange={v => updateHop(idx, { name: v })} />
+                  <SelectField label="跳点协议" value={hopType} onChange={v => updateHop(idx, { type: v })}>
+                    <option value="socks5">SOCKS5（支持账密）</option>
+                    <option value="http">HTTP CONNECT（支持账密）</option>
+                    <option value="https">HTTPS（TLS 加密代理，支持隧道内嵌套 TLS）</option>
+                    <option value="socks4">SOCKS4 / SOCKS4a（无密码）</option>
+                  </SelectField>
+                  <Field label="主机 (Host / IP)" value={hop.host || ""} onChange={v => updateHop(idx, { host: v })} />
+                  <Field label="端口 (Port)" type="number" value={hop.port || ""} onChange={v => updateHop(idx, { port: v })} />
+                  <Field label="用户名（可选）" value={hop.username || ""} onChange={v => updateHop(idx, { username: v })} />
+                  <PasswordField
+                    label={hopType === "socks4" ? "密码（SOCKS4 不支持）" : "密码（可选）"}
+                    value={hop.password || ""}
+                    disabled={hopType === "socks4"}
+                    onChange={v => updateHop(idx, { password: v })}
+                  />
+                </div>
+              </div>
+            );
+          })}
+
+          <div className="env-editor__grid env-editor__grid--two">
+            <Field
+              label="单跳连接超时 (ms)"
+              type="number"
+              value={connectTimeoutMs}
+              onChange={v => updateProxy(next => {
+                next.chain_options = { ...(next.chain_options || {}), connect_timeout_ms: v };
+              })}
+            />
+            <Field
+              label="单跳握手超时 (ms)"
+              type="number"
+              value={handshakeTimeoutMs}
+              onChange={v => updateProxy(next => {
+                next.chain_options = { ...(next.chain_options || {}), handshake_timeout_ms: v };
+              })}
+            />
+          </div>
+        </div>
+      )}
+
+      {uiMode !== "disabled" && (
+        <div className="env-editor__grid">
+          <CheckField
+            label="禁止失败回退直连（Fail-Closed：认证失败或代理不可达时绝不裸连）"
+            checked={failClosed}
+            onChange={checked => updateProxy(next => {
+              next.fallback_on_failure = !checked;
+            })}
+          />
+          <CheckField
+            label="远端 DNS 解析（通过代理远端解析目标域名，防本地 DNS 泄露）"
+            checked={remoteDns}
+            onChange={checked => updateProxy(next => {
+              next.default = { ...(next.default || {}), remote_dns: checked };
+              next.dns = { ...(next.dns || {}), socks_remote_dns: checked };
+              if (Array.isArray(next.chain)) {
+                next.chain = next.chain.map(h => ({ ...h, remote_dns: checked }));
+              }
+            })}
+          />
+          <Field
+            label="绕过代理名单 (no_proxy_for，逗号分隔)"
+            value={noProxyText}
+            onChange={v => updateProxy(next => {
+              next.no_proxy_for = parseList(v);
+            })}
+          />
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function FingerprintForm({ fingerprint, setFingerprint }) {
   if (!fingerprint) {
     return null;
@@ -516,8 +900,11 @@ export default function EnvironmentPane({ env, onClose }) {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [tab, setTab] = useState("form");
+  const [jsonTarget, setJsonTarget] = useState("fingerprint");
   const [fingerprint, setFingerprint] = useState(null);
   const [fpText, setFpText] = useState("");
+  const [proxyConfig, setProxyConfig] = useState(null);
+  const [proxyText, setProxyText] = useState("");
   const [importText, setImportText] = useState("");
 
   const selected = useMemo(() => items.find(x => x.id === selectedId) || null, [items, selectedId]);
@@ -576,6 +963,8 @@ export default function EnvironmentPane({ env, onClose }) {
     if (!env || !id) {
       setFingerprint(null);
       setFpText("");
+      setProxyConfig(null);
+      setProxyText("");
       return;
     }
     setBusy(true);
@@ -588,14 +977,23 @@ export default function EnvironmentPane({ env, onClose }) {
       if (id === CURRENT_PROCESS_TARGET && !currentApi) {
         setFingerprint(null);
         setFpText("");
+        setProxyConfig(null);
+        setProxyText("");
         return;
       }
       const fp =
         id === CURRENT_PROCESS_TARGET
           ? await currentApi.readCurrentProcessConfig({ type: "fingerprint" })
           : await env.readConfig({ id, type: "fingerprint" });
+      const px =
+        id === CURRENT_PROCESS_TARGET
+          ? await currentApi.readCurrentProcessConfig({ type: "proxy" }).catch(() => ({ config: defaultProxy() }))
+          : await env.readConfig({ id, type: "proxy" }).catch(() => ({ config: defaultProxy() }));
       setFingerprint(fp.config);
       setFpText(toText(fp.config));
+      const loadedProxy = px?.config || defaultProxy();
+      setProxyConfig(loadedProxy);
+      setProxyText(toText(loadedProxy));
     } catch (e) {
       setError((e && e.message) || String(e));
     } finally {
@@ -616,6 +1014,12 @@ export default function EnvironmentPane({ env, onClose }) {
       setFpText(toText(fingerprint));
     }
   }, [fingerprint, tab]);
+
+  useEffect(() => {
+    if (tab !== "json" && proxyConfig) {
+      setProxyText(toText(proxyConfig));
+    }
+  }, [proxyConfig, tab]);
 
   // 当前主进程的指纹接口都在主环境后端上。缺方法说明侧栏和后端模块不是同一版本，直接报出来，
   // 不再退回到另一份旧后端（那份旧拷贝没有后续修复，会把主浏览器代理改成直连）。
@@ -784,6 +1188,39 @@ export default function EnvironmentPane({ env, onClose }) {
     }
   }
 
+  async function saveProxy(fromJson = false) {
+    if (!selectedId) {
+      return;
+    }
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      const config = fromJson ? JSON.parse(proxyText) : clone(proxyConfig || defaultProxy());
+      validateProxy(config);
+      const isCurrent = selectedId === CURRENT_PROCESS_TARGET;
+      const currentApi = isCurrent ? await getCurrentProcessApi("writeCurrentProcessConfig") : null;
+      if (isCurrent && !currentApi) {
+        return;
+      }
+      const res = isCurrent
+        ? await currentApi.writeCurrentProcessConfig({ type: "proxy", config })
+        : await env.writeConfig({ id: selectedId, type: "proxy", config });
+      setProxyConfig(res.config);
+      setProxyText(toText(res.config));
+      await refresh(selectedId);
+      if (isCurrent) {
+        await promptCurrentProcessRestart("当前主进程代理已保存", "代理配置已保存；手动重启主进程后生效");
+      } else {
+        setNotice(running ? "代理配置已保存，重开环境后生效" : "代理配置已保存");
+      }
+    } catch (e) {
+      setError((e && e.message) || String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function copyCaptureScript() {
     setError("");
     setNotice("");
@@ -845,6 +1282,8 @@ export default function EnvironmentPane({ env, onClose }) {
       await currentApi.resetCurrentProcessDefault({ confirm: true });
       setFingerprint(null);
       setFpText("");
+      setProxyConfig(null);
+      setProxyText("");
       await refresh(CURRENT_PROCESS_TARGET);
       await loadConfig(CURRENT_PROCESS_TARGET);
       await promptCurrentProcessRestart("当前主进程已还原默认", "已还原默认，重启后生效");
@@ -1023,7 +1462,7 @@ export default function EnvironmentPane({ env, onClose }) {
             {currentProcessSelected ? (
               <>
                 <span>主进程配置</span>
-                <span>已写入当前 profile，重启生效</span>
+                <span>代理：{summarizeProxy(proxyConfig)}</span>
                 <span title={currentFingerprintPath}>{shortPath(currentFingerprintPath)}</span>
                 <span title={currentProcess?.profilePath || ""}>{shortPath(currentProcess?.profilePath || "")}</span>
               </>
@@ -1031,7 +1470,7 @@ export default function EnvironmentPane({ env, onClose }) {
               <>
                 <span title={selected.runtime?.processLabel || selected.processLabel || ""}>{selected.runtime?.processLabel || selected.processLabel || "-"}</span>
                 <span>{selected.runtime?.marionettePort ? `Marionette :${selected.runtime.marionettePort}` : "Marionette -"}</span>
-                <span>数据：独立 profile 保存</span>
+                <span>代理：{summarizeProxy(proxyConfig)}</span>
                 <span title={selected.profilePath}>{shortPath(selected.profilePath)}</span>
               </>
             )}
@@ -1039,6 +1478,7 @@ export default function EnvironmentPane({ env, onClose }) {
 
           <div className="env-tabs">
             <button type="button" className={tab === "form" ? "is-active" : ""} onClick={() => setTab("form")}>指纹</button>
+            <button type="button" className={tab === "proxy" ? "is-active" : ""} onClick={() => setTab("proxy")}>代理</button>
             <button type="button" className={tab === "import" ? "is-active" : ""} onClick={() => setTab("import")}>导入</button>
             <button type="button" className={tab === "json" ? "is-active" : ""} onClick={() => setTab("json")}>JSON</button>
           </div>
@@ -1053,12 +1493,48 @@ export default function EnvironmentPane({ env, onClose }) {
             </>
           )}
 
+          {tab === "proxy" && (
+            <>
+              <ProxyForm proxy={proxyConfig} setProxy={setProxyConfig} />
+              <div className="env-detail__actions">
+                <button type="button" className="is-primary" onClick={() => saveProxy(false)} disabled={busy || !proxyConfig}>保存代理</button>
+              </div>
+            </>
+          )}
+
           {tab === "json" && (
             <>
-              <textarea className="env-json" value={fpText} onChange={e => setFpText(e.target.value)} spellCheck={false} />
-              <div className="env-detail__actions">
-                <button type="button" onClick={() => saveFingerprint(true)} disabled={busy}>保存 JSON</button>
+              <div className="env-json-switch">
+                <button
+                  type="button"
+                  className={jsonTarget === "fingerprint" ? "is-active" : ""}
+                  onClick={() => setJsonTarget("fingerprint")}
+                >
+                  fingerprint.json
+                </button>
+                <button
+                  type="button"
+                  className={jsonTarget === "proxy" ? "is-active" : ""}
+                  onClick={() => setJsonTarget("proxy")}
+                >
+                  proxy.json
+                </button>
               </div>
+              {jsonTarget === "fingerprint" ? (
+                <>
+                  <textarea className="env-json" value={fpText} onChange={e => setFpText(e.target.value)} spellCheck={false} />
+                  <div className="env-detail__actions">
+                    <button type="button" onClick={() => saveFingerprint(true)} disabled={busy}>保存指纹 JSON</button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <textarea className="env-json" value={proxyText} onChange={e => setProxyText(e.target.value)} spellCheck={false} />
+                  <div className="env-detail__actions">
+                    <button type="button" onClick={() => saveProxy(true)} disabled={busy}>保存代理 JSON</button>
+                  </div>
+                </>
+              )}
             </>
           )}
 

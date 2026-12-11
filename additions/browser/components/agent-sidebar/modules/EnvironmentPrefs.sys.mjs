@@ -17,6 +17,10 @@ import {
 
 export const USERJS_BLOCK_START = "// >>> Firefox Reverse current-process fingerprint prefs";
 export const USERJS_BLOCK_END = "// <<< Firefox Reverse current-process fingerprint prefs";
+export const MAX_PROXY_CHAIN_HOPS = 5;
+export const FAIL_CLOSED_PROXY_HOST = "127.0.0.1";
+export const FAIL_CLOSED_PROXY_PORT = 9;
+export const PROXY_HOP_TYPES = Object.freeze(["socks5", "http", "https", "socks4"]);
 const AUTOMATION_STEALTH_PREFS = {
   "remote.prefs.recommended": false,
   "frx.hideRemoteControlCue": true,
@@ -92,15 +96,145 @@ function userPrefNames(lines) {
   return out;
 }
 
-function proxyTypeOf(proxy) {
-  const def = proxy && typeof proxy.default === "object" ? proxy.default : {};
-  return String(def.type || proxy?.type || "direct").toLowerCase();
+const UTF8_ENCODER = new TextEncoder();
+const ENDPOINT_PROXY_TYPES = new Set(["socks5", "socks4", "http", "https"]);
+const SINGLE_NON_ENDPOINT_TYPES = new Set(["direct", "system", "wpad", "pac"]);
+
+export function normalizeProxyHost(rawHost) {
+  const trimmed = String(rawHost ?? "").trim();
+  if (trimmed.startsWith("[") && trimmed.endsWith("]") && trimmed.slice(1, -1).includes(":")) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+export function canonicalProxyType(rawType, version = null) {
+  const lower = String(rawType ?? "direct").trim().toLowerCase();
+  if (lower === "socks") {
+    return Number(version) === 4 ? "socks4" : "socks5";
+  }
+  if (lower === "socks5" || lower === "socks4" || lower === "direct" || lower === "system" || lower === "pac") {
+    return lower;
+  }
+  if (lower === "http" || lower === "manual") {
+    return "http";
+  }
+  if (lower === "https" || lower === "ssl") {
+    return "https";
+  }
+  if (lower === "wpad" || lower === "auto-detect") {
+    return "wpad";
+  }
+  return lower;
+}
+
+export function parseNoProxyList(rawNoProxy) {
+  if (rawNoProxy == null) {
+    return ["localhost", "127.0.0.1", "::1"];
+  }
+  const items = Array.isArray(rawNoProxy) ? rawNoProxy : String(rawNoProxy).split(",");
+  return items.map(item => String(item ?? "").trim()).filter(Boolean);
+}
+
+function parseIpv4Int(host) {
+  const parts = String(host).split(".");
+  if (parts.length !== 4) {
+    return null;
+  }
+  let acc = 0;
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) {
+      return null;
+    }
+    const n = Number(part);
+    if (n < 0 || n > 255) {
+      return null;
+    }
+    acc = ((acc << 8) | n) >>> 0;
+  }
+  return acc;
+}
+
+export function isHostBypassedByNoProxy(rawHost, rawPort, noProxyList) {
+  const host = normalizeProxyHost(rawHost).toLowerCase();
+  if (!host) {
+    return false;
+  }
+  const port = Number(rawPort) || 0;
+  const list = Array.isArray(noProxyList) ? noProxyList : parseNoProxyList(noProxyList);
+  const hostIpv4 = parseIpv4Int(host);
+  const isIpLiteral = hostIpv4 !== null || host.includes(":");
+
+  for (const rawEntry of list) {
+    const entry = String(rawEntry ?? "").trim().toLowerCase();
+    if (!entry) {
+      continue;
+    }
+    if (entry === "*") {
+      return true;
+    }
+    if (entry === "<local>") {
+      if (!isIpLiteral && !host.includes(".")) {
+        return true;
+      }
+      continue;
+    }
+    if (entry.includes("/") && hostIpv4 !== null) {
+      const [cidrHost, prefixStr] = entry.split("/");
+      const cidrIp = parseIpv4Int(cidrHost);
+      const prefix = Number(prefixStr);
+      if (cidrIp !== null && Number.isInteger(prefix) && prefix >= 0 && prefix <= 32) {
+        const mask = prefix === 0 ? 0 : (~0 << (32 - prefix)) >>> 0;
+        if ((hostIpv4 & mask) === (cidrIp & mask)) {
+          return true;
+        }
+      }
+      continue;
+    }
+    let pattern = entry;
+    let entryPort = 0;
+    if (pattern.startsWith("[")) {
+      const closeIdx = pattern.indexOf("]");
+      if (closeIdx > 0) {
+        const rest = pattern.slice(closeIdx + 1);
+        pattern = pattern.slice(1, closeIdx);
+        if (rest.startsWith(":")) {
+          entryPort = Number(rest.slice(1)) || 0;
+        }
+      }
+    } else if (pattern.split(":").length === 2) {
+      const [hPart, pPart] = pattern.split(":");
+      if (/^\d+$/.test(pPart)) {
+        pattern = hPart;
+        entryPort = Number(pPart) || 0;
+      }
+    }
+    if (entryPort && port && entryPort !== port) {
+      continue;
+    }
+    if (entryPort && !port) {
+      continue;
+    }
+    if (pattern.startsWith("*.")) {
+      pattern = pattern.slice(1);
+    }
+    if (pattern.startsWith(".")) {
+      const suffix = pattern.slice(1);
+      if (host === suffix || host.endsWith("." + suffix)) {
+        return true;
+      }
+    } else if (host === pattern) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function defaultProxy() {
   return {
     schemaVersion: SCHEMA_VERSION,
     enabled: false,
+    mode: "single",
     default: {
       type: "direct",
       host: "",
@@ -108,6 +242,11 @@ export function defaultProxy() {
       username: "",
       password: "",
       remote_dns: true,
+    },
+    chain: [],
+    chain_options: {
+      connect_timeout_ms: 15000,
+      handshake_timeout_ms: 15000,
     },
     rules: [],
     fallback_on_failure: true,
@@ -120,6 +259,325 @@ export function defaultProxy() {
       proxy_only_if_behind_proxy: true,
     },
   };
+}
+
+function normalizeEndpointObject(raw, fallbackType = "direct", index = null) {
+  const obj = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  const type = canonicalProxyType(obj.type ?? fallbackType, obj.version);
+  const host = normalizeProxyHost(obj.host);
+  const port = clampInt(obj.port, 0, 65535, 0);
+  const username = obj.username == null ? "" : String(obj.username);
+  const password = obj.password == null ? "" : String(obj.password);
+  const remoteDns = obj.remote_dns !== false;
+  const out = {
+    type,
+    host,
+    port,
+    username,
+    password,
+    remote_dns: remoteDns,
+  };
+  if (index !== null) {
+    out.id = String(obj.id || `hop-${index + 1}`).trim() || `hop-${index + 1}`;
+    out.name = String(obj.name ?? "").trim();
+    out.enabled = obj.enabled !== false;
+  } else {
+    if (obj.applyToHttps === false) {
+      out.applyToHttps = false;
+    }
+    if (obj.pacUrl || obj.url) {
+      out.pacUrl = String(obj.pacUrl || obj.url || "").trim();
+    }
+  }
+  return out;
+}
+
+export function normalizeProxy(proxy = {}) {
+  const src = proxy && typeof proxy === "object" && !Array.isArray(proxy) ? proxy : {};
+  const enabled = src.enabled === true;
+  const defRaw = src.default && typeof src.default === "object" && !Array.isArray(src.default)
+    ? src.default
+    : { type: src.type || "direct" };
+  const def = normalizeEndpointObject(defRaw, src.type || "direct", null);
+  const rawChain = Array.isArray(src.chain) ? src.chain : [];
+  const chain = rawChain
+    .filter(item => item && typeof item === "object" && !Array.isArray(item))
+    .map((item, idx) => normalizeEndpointObject(item, "socks5", idx));
+  const activeHops = chain.filter(hop => hop.enabled !== false);
+
+  let mode = String(src.mode ?? "").trim().toLowerCase();
+  if (mode !== "chain" && mode !== "single") {
+    mode = activeHops.length > 0 && def.type === "direct" ? "chain" : "single";
+  }
+
+  const globalRemoteDns = src.dns?.socks_remote_dns !== false && src.chain_options?.remote_dns !== false;
+  const fallbackOnFailure = src.fallback_on_failure !== false;
+  const noProxyFor = parseNoProxyList(src.no_proxy_for);
+  const chainOptions = {
+    connect_timeout_ms: clampInt(src.chain_options?.connect_timeout_ms, 1000, 120000, 15000),
+    handshake_timeout_ms: clampInt(src.chain_options?.handshake_timeout_ms, 1000, 120000, 15000),
+  };
+
+  const normalizeOverride = (rawOverride, defaultKind) => {
+    if (!rawOverride || typeof rawOverride !== "object" || Array.isArray(rawOverride)) {
+      return null;
+    }
+    const normalized = normalizeEndpointObject(rawOverride, defaultKind, null);
+    return normalized.host || normalized.port ? normalized : null;
+  };
+
+  const overrides = {
+    http: normalizeOverride(src.http, "http"),
+    ssl: normalizeOverride(src.ssl || src.https, src.https && !src.ssl ? (src.https.type || "http") : "http"),
+    socks: normalizeOverride(src.socks, Number(src.socks?.version) === 4 ? "socks4" : "socks5"),
+  };
+
+  let effectiveMode = "disabled";
+  let singleEndpoint = def;
+  let singleOverrides = overrides;
+  if (enabled) {
+    if (mode === "chain") {
+      if (activeHops.length === 1) {
+        effectiveMode = "single";
+        singleEndpoint = activeHops[0];
+        singleOverrides = { http: null, ssl: null, socks: null };
+      } else {
+        effectiveMode = "chain";
+      }
+    } else if (SINGLE_NON_ENDPOINT_TYPES.has(def.type) && !overrides.http && !overrides.ssl && !overrides.socks) {
+      effectiveMode = def.type;
+    } else {
+      effectiveMode = "single";
+    }
+  }
+
+  const remoteDns =
+    (mode === "chain"
+      ? activeHops.every(hop => hop.remote_dns !== false)
+      : singleEndpoint.remote_dns !== false) && globalRemoteDns;
+
+  return {
+    enabled,
+    mode,
+    effectiveMode,
+    default: def,
+    singleEndpoint,
+    overrides: singleOverrides,
+    chain,
+    activeHops,
+    chainOptions,
+    remoteDns,
+    fallbackOnFailure,
+    noProxyFor,
+    rules: Array.isArray(src.rules) ? src.rules : [],
+  };
+}
+
+export function resolveSingleUpstreamForScheme(normalized, rawScheme = "https") {
+  if (!normalized || !normalized.enabled || normalized.effectiveMode !== "single") {
+    return null;
+  }
+  const scheme = String(rawScheme || "https").replace(/:$/, "").toLowerCase();
+  const base = normalized.singleEndpoint;
+  const ov = normalized.overrides || {};
+  const isHttpLike = scheme === "http" || scheme === "ws";
+  const isHttpsLike = scheme === "https" || scheme === "wss";
+
+  let chosen = null;
+  if (isHttpLike && ov.http?.host && ov.http?.port) {
+    chosen = ov.http;
+  } else if (isHttpsLike && ov.ssl?.host && ov.ssl?.port) {
+    chosen = ov.ssl;
+  } else if (ov.socks?.host && ov.socks?.port && (base.type === "direct" || base.type === "socks5" || base.type === "socks4" || (base.type === "http" && isHttpsLike && base.applyToHttps === false))) {
+    chosen = ov.socks;
+  } else if (base.type === "http") {
+    if (isHttpsLike && base.applyToHttps === false) {
+      chosen = null;
+    } else if (base.host && base.port) {
+      chosen = base;
+    }
+  } else if (ENDPOINT_PROXY_TYPES.has(base.type) && base.host && base.port) {
+    chosen = base;
+  }
+
+  if (!chosen) {
+    return null;
+  }
+  return {
+    ...chosen,
+    remote_dns: chosen.remote_dns !== false && normalized.remoteDns,
+  };
+}
+
+function validateHostAndPort(rawObj, type, label, requireEndpoint) {
+  const rawHost = rawObj?.host;
+  const host = normalizeProxyHost(rawHost);
+  const rawPort = rawObj?.port;
+  const hasAnyEndpointField = Boolean(host) || (rawPort !== undefined && rawPort !== null && rawPort !== "" && Number(rawPort) !== 0);
+
+  if (!requireEndpoint && !hasAnyEndpointField) {
+    return;
+  }
+  if (!host) {
+    throw new Error(`${label}: proxy host is required`);
+  }
+  if (/[\s\x00-\x1f\x7f/@]/.test(host) || host.includes("://")) {
+    throw new Error(`${label}: invalid proxy host "${host}" (must be hostname or IP without scheme or credentials)`);
+  }
+  const portNum = typeof rawPort === "number" ? rawPort : Number(String(rawPort ?? "").trim());
+  if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+    throw new Error(`${label}: proxy port must be an integer between 1 and 65535`);
+  }
+  if (rawObj?.username != null && typeof rawObj.username !== "string") {
+    throw new Error(`${label}: proxy username must be a string`);
+  }
+  if (rawObj?.password != null && typeof rawObj.password !== "string") {
+    throw new Error(`${label}: proxy password must be a string`);
+  }
+  const username = rawObj?.username == null ? "" : rawObj.username;
+  const password = rawObj?.password == null ? "" : rawObj.password;
+  if (type === "socks4") {
+    if (password.length > 0) {
+      throw new Error(`${label}: SOCKS4 does not support password authentication; use SOCKS5 instead`);
+    }
+  } else if (type === "socks5") {
+    if (password.length > 0 && username.length === 0) {
+      throw new Error(`${label}: SOCKS5 password authentication requires a non-empty username (RFC 1929)`);
+    }
+    if (UTF8_ENCODER.encode(username).length > 255 || UTF8_ENCODER.encode(password).length > 255) {
+      throw new Error(`${label}: SOCKS5 username and password must each be at most 255 UTF-8 bytes (RFC 1929)`);
+    }
+  } else if (type === "http" || type === "https") {
+    if (/[\r\n]/.test(username) || /[\r\n]/.test(password)) {
+      throw new Error(`${label}: HTTP/HTTPS proxy credentials must not contain CR/LF characters`);
+    }
+    if (username.includes(":")) {
+      throw new Error(`${label}: HTTP/HTTPS Basic proxy username cannot contain ":" (RFC 7617)`);
+    }
+    if (password.length > 0 && username.length === 0) {
+      throw new Error(`${label}: proxy password requires a non-empty username`);
+    }
+  }
+}
+
+export function validateProxy(proxy) {
+  if (!proxy || typeof proxy !== "object" || Array.isArray(proxy)) {
+    throw new Error("proxy configuration must be a JSON object");
+  }
+  if (proxy.enabled !== undefined && typeof proxy.enabled !== "boolean") {
+    throw new Error("proxy.enabled must be a boolean");
+  }
+  if (proxy.fallback_on_failure !== undefined && typeof proxy.fallback_on_failure !== "boolean") {
+    throw new Error("proxy.fallback_on_failure must be a boolean");
+  }
+  if (proxy.rules !== undefined) {
+    if (!Array.isArray(proxy.rules)) {
+      throw new Error("proxy.rules must be an array");
+    }
+    if (proxy.rules.length > 0) {
+      throw new Error("proxy rules routing is not supported in this version; leave rules empty ([])");
+    }
+  }
+  if (proxy.mode !== undefined) {
+    const rawMode = String(proxy.mode).trim().toLowerCase();
+    if (rawMode !== "single" && rawMode !== "chain") {
+      throw new Error(`unsupported proxy mode: "${proxy.mode}" (expected "single" or "chain")`);
+    }
+  }
+  if (proxy.chain !== undefined && !Array.isArray(proxy.chain)) {
+    throw new Error("proxy.chain must be an array");
+  }
+  if (proxy.chain_options !== undefined) {
+    if (!proxy.chain_options || typeof proxy.chain_options !== "object" || Array.isArray(proxy.chain_options)) {
+      throw new Error("proxy.chain_options must be an object");
+    }
+    for (const key of ["connect_timeout_ms", "handshake_timeout_ms"]) {
+      if (proxy.chain_options[key] !== undefined) {
+        const v = Number(proxy.chain_options[key]);
+        if (!Number.isFinite(v) || v < 1000 || v > 120000) {
+          throw new Error(`proxy.chain_options.${key} must be between 1000 and 120000 ms`);
+        }
+      }
+    }
+  }
+
+  const enabled = proxy.enabled === true;
+  const normalized = normalizeProxy(proxy);
+
+  if (Array.isArray(proxy.chain)) {
+    for (let i = 0; i < proxy.chain.length; i++) {
+      const hop = proxy.chain[i];
+      const label = `proxy.chain[${i}]`;
+      if (!hop || typeof hop !== "object" || Array.isArray(hop)) {
+        throw new Error(`${label} must be an object`);
+      }
+      if (hop.enabled !== undefined && typeof hop.enabled !== "boolean") {
+        throw new Error(`${label}.enabled must be a boolean`);
+      }
+      const hopActive = hop.enabled !== false;
+      const hopType = canonicalProxyType(hop.type ?? "socks5", hop.version);
+      if (!ENDPOINT_PROXY_TYPES.has(hopType)) {
+        throw new Error(`${label}: unsupported chain hop type "${hop.type}" (supported: socks5, http, https, socks4)`);
+      }
+      validateHostAndPort(hop, hopType, label, enabled && normalized.mode === "chain" && hopActive);
+    }
+  }
+
+  if (normalized.mode === "chain") {
+    if (enabled && normalized.activeHops.length === 0) {
+      throw new Error("proxy chain mode requires at least 1 enabled hop when proxy is enabled");
+    }
+    if (normalized.activeHops.length > MAX_PROXY_CHAIN_HOPS) {
+      throw new Error(`proxy chain supports at most ${MAX_PROXY_CHAIN_HOPS} enabled hops`);
+    }
+    for (let i = 1; i < normalized.activeHops.length; i++) {
+      const prev = normalized.activeHops[i - 1];
+      const curr = normalized.activeHops[i];
+      if (
+        prev.type === curr.type &&
+        prev.host.toLowerCase() === curr.host.toLowerCase() &&
+        prev.port === curr.port
+      ) {
+        throw new Error(`proxy.chain: adjacent duplicate hop ${curr.type}://${curr.host}:${curr.port} would create a self-loop`);
+      }
+    }
+  } else {
+    const defRaw = proxy.default && typeof proxy.default === "object" && !Array.isArray(proxy.default)
+      ? proxy.default
+      : { type: proxy.type || "direct" };
+    const defType = canonicalProxyType(defRaw.type ?? "direct", defRaw.version);
+    if (!ENDPOINT_PROXY_TYPES.has(defType) && !SINGLE_NON_ENDPOINT_TYPES.has(defType)) {
+      throw new Error(`proxy.default: unsupported proxy type "${defRaw.type}"`);
+    }
+    if (defType === "pac" && enabled) {
+      const pacUrl = String(defRaw.pacUrl || defRaw.url || "").trim();
+      if (!pacUrl) {
+        throw new Error("proxy.default: PAC mode requires a non-empty pacUrl");
+      }
+    }
+    const hasOverride = Boolean(normalized.overrides.http || normalized.overrides.ssl || normalized.overrides.socks);
+    if (ENDPOINT_PROXY_TYPES.has(defType)) {
+      validateHostAndPort(defRaw, defType, "proxy.default", enabled && !hasOverride);
+    }
+    for (const [slot, rawOverride, fallbackKind] of [
+      ["proxy.http", proxy.http, "http"],
+      ["proxy.ssl", proxy.ssl || proxy.https, "http"],
+      ["proxy.socks", proxy.socks, Number(proxy.socks?.version) === 4 ? "socks4" : "socks5"],
+    ]) {
+      if (rawOverride !== undefined && rawOverride !== null) {
+        if (typeof rawOverride !== "object" || Array.isArray(rawOverride)) {
+          throw new Error(`${slot} must be an object`);
+        }
+        const ovType = canonicalProxyType(rawOverride.type ?? fallbackKind, rawOverride.version);
+        if (!ENDPOINT_PROXY_TYPES.has(ovType)) {
+          throw new Error(`${slot}: unsupported proxy type "${rawOverride.type}"`);
+        }
+        validateHostAndPort(rawOverride, ovType, slot, false);
+      }
+    }
+  }
+
+  return normalized;
 }
 
 export function fingerprintUserPrefs(fingerprint = {}, resetNative = false) {
@@ -209,93 +667,117 @@ export function fingerprintUserPrefs(fingerprint = {}, resetNative = false) {
 
 export function proxyUserPrefs(proxy = {}, fingerprint = {}) {
   const lines = [];
-  const def = proxy && typeof proxy.default === "object" ? proxy.default : {};
-  const enabled = proxy && proxy.enabled === true;
-  const type = enabled ? proxyTypeOf(proxy) : "direct";
-  const noProxy = Array.isArray(proxy.no_proxy_for)
-    ? proxy.no_proxy_for.join(",")
-    : String(proxy.no_proxy_for || "localhost,127.0.0.1,::1");
+  const normalized = normalizeProxy(proxy);
+  const noProxy = normalized.noProxyFor.join(",");
 
   pushUserPref(lines, "network.proxy.no_proxies_on", noProxy);
 
-  if (type === "direct" || !enabled) {
+  if (!normalized.enabled || normalized.effectiveMode === "disabled" || normalized.effectiveMode === "direct") {
+    pushUserPref(lines, "frx.proxy.managed", false);
     pushUserPref(lines, "network.proxy.type", 0);
     return lines;
   }
-  if (type === "system") {
+  if (normalized.effectiveMode === "system") {
+    pushUserPref(lines, "frx.proxy.managed", true);
+    pushUserPref(lines, "frx.proxy.mode", "system");
     pushUserPref(lines, "network.proxy.type", 5);
     return lines;
   }
-  if (type === "wpad" || type === "auto-detect") {
+  if (normalized.effectiveMode === "wpad") {
+    pushUserPref(lines, "frx.proxy.managed", true);
+    pushUserPref(lines, "frx.proxy.mode", "wpad");
     pushUserPref(lines, "network.proxy.type", 4);
     pushUserPref(lines, "network.proxy.system_wpad", true);
     return lines;
   }
-  if (type === "pac") {
+  if (normalized.effectiveMode === "pac") {
+    pushUserPref(lines, "frx.proxy.managed", true);
+    pushUserPref(lines, "frx.proxy.mode", "pac");
     pushUserPref(lines, "network.proxy.type", 2);
-    pushUserPref(lines, "network.proxy.autoconfig_url", String(def.pacUrl || def.url || ""));
+    pushUserPref(lines, "network.proxy.autoconfig_url", String(normalized.default.pacUrl || ""));
     return lines;
   }
 
+  pushUserPref(lines, "frx.proxy.managed", true);
+  pushUserPref(lines, "frx.proxy.mode", normalized.effectiveMode);
   pushUserPref(lines, "network.proxy.type", 1);
-  const host = String(def.host || "");
-  const port = clampInt(def.port, 0, 65535, 0);
-  const remoteDns = def.remote_dns !== false && proxy.dns?.socks_remote_dns !== false;
 
-  const setHostPort = (kind, value) => {
-    if (!value || typeof value !== "object") {
-      return;
-    }
-    const h = String(value.host || "");
-    const p = clampInt(value.port, 0, 65535, 0);
-    if (h) {
-      pushUserPref(lines, `network.proxy.${kind}`, h);
-    }
-    if (p) {
-      pushUserPref(lines, `network.proxy.${kind}_port`, p);
-    }
-  };
+  if (normalized.effectiveMode === "chain") {
+    // 静态 Fail-Closed 托底：运行时 channel filter 就绪前（或配置异常时）将非绕过流量导向本机关闭端口 9，
+    // 配合 failover_direct=false 杜绝裸连泄漏，同时让 WebRTC proxy_only 识别当前处于代理保护下。
+    pushUserPref(lines, "network.proxy.socks", FAIL_CLOSED_PROXY_HOST);
+    pushUserPref(lines, "network.proxy.socks_port", FAIL_CLOSED_PROXY_PORT);
+    pushUserPref(lines, "network.proxy.socks_version", 5);
+    pushUserPref(lines, "network.proxy.socks_remote_dns", normalized.remoteDns);
+    pushUserPref(lines, "network.proxy.socks5_remote_dns", normalized.remoteDns);
+  } else {
+    const endpoint = normalized.singleEndpoint;
+    const type = endpoint.type;
+    const host = endpoint.host;
+    const port = endpoint.port;
 
-  if (type === "http" || type === "manual") {
-    if (host) {
-      pushUserPref(lines, "network.proxy.http", host);
-    }
-    if (port) {
-      pushUserPref(lines, "network.proxy.http_port", port);
-    }
-    if (def.applyToHttps !== false) {
+    const setHostPort = (kind, value) => {
+      if (!value || typeof value !== "object") {
+        return;
+      }
+      const h = normalizeProxyHost(value.host);
+      const p = clampInt(value.port, 0, 65535, 0);
+      if (h) {
+        pushUserPref(lines, `network.proxy.${kind}`, h);
+      }
+      if (p) {
+        pushUserPref(lines, `network.proxy.${kind}_port`, p);
+      }
+    };
+
+    if (type === "http") {
       if (host) {
+        pushUserPref(lines, "network.proxy.http", host);
+      }
+      if (port) {
+        pushUserPref(lines, "network.proxy.http_port", port);
+      }
+      if (endpoint.applyToHttps !== false) {
+        if (host) {
+          pushUserPref(lines, "network.proxy.ssl", host);
+        }
+        if (port) {
+          pushUserPref(lines, "network.proxy.ssl_port", port);
+        }
+      }
+    } else if (type === "https") {
+      // Gecko 的 network.proxy.ssl 只是 HTTPS 目标的明文 HTTP 代理槽位；此处同步填满 http/ssl 防止 http:// 裸连，
+      // 运行时由 EnvironmentProxyRuntime channel filter 统一替换为真正的 TLS "https" nsIProxyInfo。
+      if (host) {
+        pushUserPref(lines, "network.proxy.http", host);
         pushUserPref(lines, "network.proxy.ssl", host);
       }
       if (port) {
+        pushUserPref(lines, "network.proxy.http_port", port);
         pushUserPref(lines, "network.proxy.ssl_port", port);
       }
+    } else if (type === "socks4" || type === "socks5") {
+      if (host) {
+        pushUserPref(lines, "network.proxy.socks", host);
+      }
+      if (port) {
+        pushUserPref(lines, "network.proxy.socks_port", port);
+      }
+      pushUserPref(lines, "network.proxy.socks_version", type === "socks4" ? 4 : 5);
     }
-  } else if (type === "https" || type === "ssl") {
-    if (host) {
-      pushUserPref(lines, "network.proxy.ssl", host);
+
+    if (normalized.mode === "single") {
+      setHostPort("http", proxy.http);
+      setHostPort("ssl", proxy.ssl || proxy.https);
+      setHostPort("socks", proxy.socks);
+      if (proxy.socks?.version) {
+        pushUserPref(lines, "network.proxy.socks_version", clampInt(proxy.socks.version, 4, 5, 5));
+      }
     }
-    if (port) {
-      pushUserPref(lines, "network.proxy.ssl_port", port);
-    }
-  } else if (type === "socks" || type === "socks4" || type === "socks5") {
-    if (host) {
-      pushUserPref(lines, "network.proxy.socks", host);
-    }
-    if (port) {
-      pushUserPref(lines, "network.proxy.socks_port", port);
-    }
-    pushUserPref(lines, "network.proxy.socks_version", type === "socks4" ? 4 : 5);
+    pushUserPref(lines, "network.proxy.socks_remote_dns", normalized.remoteDns);
+    pushUserPref(lines, "network.proxy.socks5_remote_dns", normalized.remoteDns);
   }
 
-  setHostPort("http", proxy.http);
-  setHostPort("ssl", proxy.ssl || proxy.https);
-  setHostPort("socks", proxy.socks);
-  if (proxy.socks?.version) {
-    pushUserPref(lines, "network.proxy.socks_version", clampInt(proxy.socks.version, 4, 5, 5));
-  }
-  pushUserPref(lines, "network.proxy.socks_remote_dns", remoteDns);
-  pushUserPref(lines, "network.proxy.socks5_remote_dns", remoteDns);
   if (proxy.fallback_on_failure === false) {
     pushUserPref(lines, "network.proxy.failover_direct", false);
   }

@@ -127,6 +127,7 @@ with zipfile.ZipFile(resource_root / "browser/omni.ja") as archive:
     assert b"MIT License" in archive.read("modules/agentsidebar/PageAccessibility.sys.mjs"), "missing accessibility bundle/license"
     registered = "\n".join(archive.read(n).decode("utf-8", "replace") for n in archive.namelist() if n.endswith(".manifest"))
     assert "EnvironmentControl.sys.mjs EnvironmentControl.firstWindowReady" in registered, "environment quit channel is not registered"
+    assert "EnvironmentProxyRuntime.sys.mjs EnvironmentProxyRuntime.beforeUIStartup" in registered, "environment proxy runtime is not registered"
     assert "右击或下拉显示历史" in archive.read("localization/zh-CN/browser/browserContext.ftl").decode()
 report = {"package": name, "packageSHA256": sha(package), "xulSHA256": sha(xul), "binaryArchitecture": architecture, "sidebarBundleSHA256": bundle_sha, "extensionParentSHA256": extension_parent_sha, "sourceCommit": commit, "buildID": build_id, "modules": modules, "generatedModules": generated, "status": "passed"}
 report["branding"] = branding_report

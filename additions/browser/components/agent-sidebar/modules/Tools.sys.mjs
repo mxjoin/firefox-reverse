@@ -1172,7 +1172,7 @@ function toolTable() {
     ),
     T(
       "env_write_current_process_config",
-      "写入当前主进程配置文件。保存后会写入当前 profile/user.js，C++ 指纹覆盖需要重启主进程后生效。",
+      "写入当前主进程配置文件。保存后会写入当前 profile/user.js，需要重启主进程后生效。type=proxy 支持单级代理（mode='single'，含 SOCKS5/HTTP/HTTPS 认证）与链式代理（mode='chain'，chain 数组 1～5 跳，每跳支持 socks5/http/https/socks4）；当前版本不支持 rules 分流规则（rules 须为空数组）。",
       {
         type: "object",
         properties: {
@@ -1317,7 +1317,7 @@ function toolTable() {
     ),
     T(
       "env_write_config",
-      "写入环境配置文件并同步 profile 启动配置，运行中需重开环境。type 支持 fingerprint 或 proxy。原生一致模式校验安装字体、渲染及音频参数，禁止部分 Screen/DPR/GPU 标签模拟。",
+      "写入环境配置文件并同步 profile 启动配置，运行中需重开环境。type 支持 fingerprint 或 proxy。原生一致模式校验安装字体、渲染及音频参数，禁止部分 Screen/DPR/GPU 标签模拟。type=proxy 支持单级认证代理（mode='single'）与 1～5 跳链式代理（mode='chain'，每跳支持 socks5/http/https/socks4，含隧道内嵌套 HTTPS）；rules 分流暂不支持须留空数组。",
       {
         type: "object",
         properties: {
